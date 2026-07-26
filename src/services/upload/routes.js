@@ -1,17 +1,14 @@
 const express = require('express');
 const router = express.Router();
 const multer = require('multer');
-const { v2: cloudinary } = require('cloudinary');
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
+const path = require('path');
 const auth = require('../../middleware/auth');
 
-cloudinary.config({ secure: true });
-
-const storage = new CloudinaryStorage({
-    cloudinary,
-    params: {
-        folder: 'roomiematch',
-        allowed_formats: ['jpeg', 'jpg', 'png', 'webp'],
+const storage = multer.diskStorage({
+    destination: (req, file, cb) => cb(null, 'uploads/'),
+    filename: (req, file, cb) => {
+        const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+        cb(null, `${unique}${path.extname(file.originalname)}`);
     },
 });
 
@@ -23,7 +20,7 @@ const upload = multer({
 router.post('/', auth, upload.array('images', 5), (req, res) => {
     if (!req.files || req.files.length === 0)
         return res.status(400).json({ error: 'Keine Bilder hochgeladen' });
-    const urls = req.files.map(f => f.path);
+    const urls = req.files.map(f => `/uploads/${f.filename}`);
     res.json({ urls });
 });
 

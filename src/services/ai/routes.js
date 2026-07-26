@@ -5,8 +5,6 @@ const auth = require('../../middleware/auth');
 
 // ═══════════════════════════════════════════════════════════════
 //  LEVEL 1 — TEXT NORMALIZATION
-//  Bevor die KI den Text analysiert, muss er normalisiert werden. Das bedeutet: alles in
-//  Kleinbuchstaben umwandeln und Umlaute ersetzen.
 // ═══════════════════════════════════════════════════════════════
 function normalize(text) {
   return text.toLowerCase()
@@ -18,31 +16,38 @@ function normalize(text) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  LEVEL 2 — NEGATION DETECTION
-//  Erkennt Verneinungen im Kontext
-// Das ist die wichtigste und schwierigste Funktion der KI. Sie prüft, ob ein Keyword im Text
-// verneint wird. Ohne sie würde "ich habe kein Haustier" als Haustier erkannt werden — ein
-// gefährlicher Fehler.
+//  LEVEL 2 — NEGATION DETECTION (verbessert)
+//  Prüft ein 8-Wort-Fenster VOR und NACH dem Keyword
 // ═══════════════════════════════════════════════════════════════
-function isNegated(text, keyword, windowSize = 6) {
-  const negations = ['nicht', 'kein', 'keine', 'keinen', 'keinem', 'nie', 'niemals', 'ohne', 'weder'];
+function isNegated(text, keyword, windowSize = 8) {
+  const negations = [
+    'nicht', 'kein', 'keine', 'keinen', 'keinem', 'keiner',
+    'nie', 'niemals', 'ohne', 'weder', 'non', 'no'
+  ];
   const words = text.split(' ');
-  const idx = words.findIndex(w => w.includes(keyword));
-  if (idx === -1) return false;
-  const start = Math.max(0, idx - windowSize);
-  const context = words.slice(start, idx + 1);
-  return negations.some(neg => context.includes(neg));
+
+  // Suche alle Vorkommen des Keywords
+  for (let i = 0; i < words.length; i++) {
+    if (words[i].includes(keyword)) {
+      // Fenster VOR dem Keyword
+      const start = Math.max(0, i - windowSize);
+      const before = words.slice(start, i);
+      if (negations.some(neg => before.includes(neg))) return true;
+
+      // Fenster NACH dem Keyword (für "Rauchen ist nicht erlaubt")
+      const after = words.slice(i + 1, Math.min(words.length, i + 4));
+      if (negations.some(neg => after.includes(neg))) return true;
+    }
+  }
+  return false;
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  LEVEL 3 — BUDGET EXTRACTION (sehr intelligent)
-// Diese Funktion sucht mit 12 verschiedenen Regex-Patterns nach einer Zahl im Text, die
-// das Budget des Nutzers darstellt. Regex ist ein Suchmuster für Text.
+//  LEVEL 3 — BUDGET EXTRACTION
 // ═══════════════════════════════════════════════════════════════
 function extractBudget(text) {
   const t = normalize(text);
   const patterns = [
-    // Direkte Angaben
     { p: /(\d{3,4})\s*euro\s*(?:pro|im|\/)\s*monat/, w: 1.0 },
     { p: /(\d{3,4})\s*€\s*(?:pro|im|\/)\s*monat/, w: 1.0 },
     { p: /monatlich(?:e|er|es)?\s*(?:miete|kosten)?\s*(?:von|bis|unter|max)?\s*(\d{3,4})/, w: 1.0 },
@@ -52,24 +57,17 @@ function extractBudget(text) {
     { p: /maximal\s+(\d{3,4})/, w: 0.9 },
     { p: /max\.\s*(\d{3,4})/, w: 0.9 },
     { p: /unter\s+(\d{3,4})\s*(?:euro|€)?/, w: 0.85 },
-    { p: /hoechstens\s+(\d{3,4})/, w: 0.85 },
     { p: /nicht\s+mehr\s+als\s+(\d{3,4})/, w: 0.9 },
     { p: /(\d{3,4})\s*(?:euro|€)\s*(?:warm|kalt)?/, w: 0.8 },
     { p: /(\d{3,4})\s*(?:im|pro)\s*monat/, w: 0.8 },
-    // Günstig/teuer Hinweise
-    { p: /guenstig|billig|preiswert/, w: 0, flag: 'cheap' },
-    { p: /gehoben|luxus|premium/, w: 0, flag: 'expensive' },
   ];
 
   let best = { value: null, weight: 0 };
   let isCheap = false;
-  let isExpensive = false;
 
-  for (const { p, w, flag } of patterns) {
+  for (const { p, w } of patterns) {
     const m = t.match(p);
     if (m) {
-      if (flag === 'cheap') { isCheap = true; continue; }
-      if (flag === 'expensive') { isExpensive = true; continue; }
       const val = parseInt(m[1]);
       if (val >= 200 && val <= 3000 && w > best.weight) {
         best = { value: val, weight: w };
@@ -77,243 +75,241 @@ function extractBudget(text) {
     }
   }
 
+  if (t.match(/guenstig|billig|preiswert|erschwinglich/)) isCheap = true;
+
   if (best.value) return best.value;
   if (isCheap) return 500;
-  if (isExpensive) return 1500;
-  return 800; // default
+  return 800;
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  LEVEL 3 — BEZIRK EXTRACTION
-// Diese Funktion sucht nach Bezirken im Text. Sie erkennt auch Synonyme und alternative Schreibweisen.
+//  LEVEL 4 — BEZIRK EXTRACTION
 // ═══════════════════════════════════════════════════════════════
 function extractDistricts(text) {
   const t = normalize(text);
   const districtMap = [
-    { keys: ['mitte', 'berlin mitte', 'stadtmitte'], name: 'Mitte', lat: 52.5200, lng: 13.4050 },
-    { keys: ['kreuzberg', 'xberg', 'so36', 'so 36'], name: 'Kreuzberg', lat: 52.4988, lng: 13.4030 },
-    { keys: ['prenzlauer berg', 'prenzlberg', 'pberg', 'p-berg'], name: 'Prenzlauer Berg', lat: 52.5384, lng: 13.4155 },
-    { keys: ['neukoelln', 'neukolln', 'nk', 'nkl'], name: 'Neukolln', lat: 52.4812, lng: 13.4351 },
-    { keys: ['friedrichshain', 'fhain', 'f-hain', 'f/h'], name: 'Friedrichshain', lat: 52.5120, lng: 13.4543 },
-    { keys: ['charlottenburg', 'charl', 'ku\'damm', 'kurfuerstendamm'], name: 'Charlottenburg', lat: 52.5167, lng: 13.3033 },
-    { keys: ['tempelhof', 'thf'], name: 'Tempelhof', lat: 52.4689, lng: 13.3932 },
-    { keys: ['schoeneberg', 'schoneberg', 'winterfeldtplatz'], name: 'Schoneberg', lat: 52.4892, lng: 13.3547 },
+    { keys: ['mitte', 'berlin mitte'], name: 'Mitte', lat: 52.5200, lng: 13.4050 },
+    { keys: ['kreuzberg', 'xberg', 'so36'], name: 'Kreuzberg', lat: 52.4988, lng: 13.4030 },
+    { keys: ['prenzlauer berg', 'prenzlberg', 'pberg'], name: 'Prenzlauer Berg', lat: 52.5384, lng: 13.4155 },
+    { keys: ['neukoelln', 'neukolln'], name: 'Neukolln', lat: 52.4812, lng: 13.4351 },
+    { keys: ['friedrichshain', 'fhain'], name: 'Friedrichshain', lat: 52.5120, lng: 13.4543 },
+    { keys: ['charlottenburg', 'ku\'damm', 'kurfuerstendamm'], name: 'Charlottenburg', lat: 52.5167, lng: 13.3033 },
+    { keys: ['tempelhof'], name: 'Tempelhof', lat: 52.4689, lng: 13.3932 },
+    { keys: ['schoeneberg', 'schoneberg'], name: 'Schoneberg', lat: 52.4892, lng: 13.3547 },
     { keys: ['wedding', 'gesundbrunnen'], name: 'Wedding', lat: 52.5491, lng: 13.3622 },
     { keys: ['moabit'], name: 'Moabit', lat: 52.5292, lng: 13.3391 },
     { keys: ['pankow'], name: 'Pankow', lat: 52.5693, lng: 13.4022 },
-    { keys: ['steglitz', 'zehlendorf'], name: 'Steglitz', lat: 52.4565, lng: 13.3239 },
+    { keys: ['steglitz'], name: 'Steglitz', lat: 52.4565, lng: 13.3239 },
     { keys: ['spandau'], name: 'Spandau', lat: 52.5366, lng: 13.2016 },
-    { keys: ['marzahn', 'hellersdorf'], name: 'Marzahn', lat: 52.5446, lng: 13.5618 },
-    { keys: ['lichtenberg', 'rummelsburg'], name: 'Lichtenberg', lat: 52.5126, lng: 13.5028 },
-    { keys: ['treptow', 'koepenick', 'kopenick'], name: 'Treptow', lat: 52.4557, lng: 13.5711 },
-    { keys: ['wilmersdorf', 'ludwigkirchplatz'], name: 'Wilmersdorf', lat: 52.4874, lng: 13.3168 },
+    { keys: ['wilmersdorf'], name: 'Wilmersdorf', lat: 52.4874, lng: 13.3168 },
     { keys: ['reinickendorf', 'tegel'], name: 'Reinickendorf', lat: 52.5766, lng: 13.3401 },
+    { keys: ['lichtenberg'], name: 'Lichtenberg', lat: 52.5126, lng: 13.5028 },
+    { keys: ['treptow', 'koepenick'], name: 'Treptow', lat: 52.4557, lng: 13.5711 },
   ];
 
   const found = [];
-  // Check for "in der Nähe von X" or "nahe X" patterns
-  const nearPattern = /(?:naehe?|nahe|in der naehe von|neben|bei)\s+(\w+)/g;
-  let nearMatch;
-  const nearHints = [];
-  while ((nearMatch = nearPattern.exec(t)) !== null) {
-    nearHints.push(nearMatch[1]);
-  }
-
   for (const district of districtMap) {
-    const isMatch = district.keys.some(key => t.includes(key));
-    const isNearMatch = nearHints.some(hint =>
-      district.keys.some(key => key.includes(hint) || hint.includes(key))
-    );
-    if ((isMatch || isNearMatch) && !found.find(f => f.name === district.name)) {
+    if (district.keys.some(key => t.includes(key)) && !found.find(f => f.name === district.name)) {
       found.push({ name: district.name, lat: district.lat, lng: district.lng });
     }
   }
-
   return found;
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  LEVEL 3 — PERSONALITY ANALYSIS
-// Diese Funktion erkennt über 18+ Persönlichkeitsmerkmale aus dem Text. Für jedes
-// Merkmal gibt es drei Listen: positive Keywords, negative Keywords und starke
-// Kontextphrasen
+//  LEVEL 5 — PERSONALITY ANALYSIS (verbessert mit Negation)
 // ═══════════════════════════════════════════════════════════════
 function analyzePersonality(text) {
   const t = normalize(text);
-  const sentences = text.toLowerCase().split(/[.!?,;]/);
-
-  // Konfidenz-basiertes Scoring
   const traits = {};
 
   const checkTrait = (name, positives, negatives = [], contextPositives = []) => {
     let score = 0;
-    let found = false;
 
-    // Direct keyword matches
     for (const kw of positives) {
-      if (t.includes(normalize(kw))) {
-        if (!isNegated(t, normalize(kw))) {
-          score += 2;
-          found = true;
-        } else {
-          score -= 1;
-        }
+      const nkw = normalize(kw);
+      if (t.includes(nkw)) {
+        if (!isNegated(t, nkw)) score += 2;
+        else score -= 2; // negiertes Keyword zählt negativ
       }
     }
 
-    // Negative keywords
     for (const kw of negatives) {
-      if (t.includes(normalize(kw))) {
-        score -= 2;
-      }
+      if (t.includes(normalize(kw))) score -= 3;
     }
 
-    // Context phrases (stronger signal)
     for (const phrase of contextPositives) {
-      if (t.includes(normalize(phrase))) {
-        score += 3;
-        found = true;
-      }
+      const np = normalize(phrase);
+      if (t.includes(np) && !isNegated(t, np)) score += 4;
     }
 
     traits[name] = { score, detected: score > 0 };
     return score > 0;
   };
 
-  // ── PERSÖNLICHKEIT ──────────────────────────────────────────
+  // ── RAUCHEN (kritisch verbessert) ───────────────────────────
+  // Positive Signale: "ich rauche", "bin Raucher"
+  // Negative Signale: "kein Raucher", "keine Raucher", "Nichtraucher", "rauche nicht"
+  const smoking = checkTrait('smoking',
+    ['rauche', 'raucher', 'raucherin', 'zigarette', 'kippe', 'tabak', 'rauchen erlaubt'],
+    [
+      'nichtraucher', 'nicht rauche', 'rauche nicht',
+      'keine raucher', 'kein raucher', 'keine raucherin',
+      'aufgehoert zu rauchen', 'ex-raucher', 'rauchen verboten',
+      'rauchfreie', 'rauchfrei', 'keine zigaretten',
+    ],
+    ['bin raucher', 'rauche gelegentlich', 'rauche draussen', 'rauche wenig', 'darf geraucht werden']
+  );
+
+  // Spezielle Negations-Erkennung für Rauchen
+  // Explizite Phrasen die IMMER Nichtraucher bedeuten
+  const nonsmokerPhrases = [
+    'keine raucher', 'kein raucher', 'nicht rauchen',
+    'nichtraucher wg', 'nichtraucher-wg', 'nicht geraucht',
+    'rauchen nicht erlaubt', 'rauchen ist nicht',
+    'ohne raucher', 'rauche selbst nicht', 'ich rauche nicht',
+    'bin nichtraucher', 'bin nichtraucherin',
+  ];
+  const isDefinitelyNonSmoker = nonsmokerPhrases.some(p => t.includes(normalize(p)));
+
+  // Explizite Phrasen die IMMER Raucher bedeuten
+  const smokerPhrases = [
+    'bin raucher', 'bin raucherin', 'ich rauche',
+    'rauche selber', 'rauche gerne', 'rauche taglich',
+    'darf geraucht werden', 'rauchen ist erlaubt',
+  ];
+  const isDefinitelySmoker = smokerPhrases.some(p => t.includes(normalize(p)));
+
+  // Überschreibe checkTrait-Ergebnis mit expliziten Phrasen
+  let finalSmoking;
+  if (isDefinitelySmoker) finalSmoking = true;
+  else if (isDefinitelyNonSmoker) finalSmoking = false;
+  else finalSmoking = smoking;
+
+  // ── HAUSTIERE (verbessert) ──────────────────────────────────
+  const pets = checkTrait('pets',
+    ['hund', 'katze', 'tier', 'haustier', 'welpe', 'kitten', 'hamster', 'kaninchen'],
+    ['keine tiere', 'kein tier', 'tierallergie', 'ohne tiere', 'keine haustiere', 'kein haustier'],
+    ['habe einen hund', 'habe eine katze', 'mit meiner katze', 'mit meinem hund', 'mein haustier']
+  );
+
+  // Explizite Tier-Phrasen
+  const noPetPhrases = ['kein haustier', 'keine haustiere', 'kein tier', 'keine tiere', 'ohne haustier', 'tierallergie'];
+  const hasPetPhrases = ['habe einen hund', 'habe eine katze', 'meine katze', 'mein hund', 'mein haustier'];
+  let finalPets;
+  if (hasPetPhrases.some(p => t.includes(normalize(p)))) finalPets = true;
+  else if (noPetPhrases.some(p => t.includes(normalize(p)))) finalPets = false;
+  else finalPets = pets;
+
+  // ── WEITERE TRAITS ──────────────────────────────────────────
   const quiet = checkTrait('quiet',
-    ['ruhig', 'leise', 'introvertiert', 'introvert', 'zurueckgezogen', 'ruhe', 'stille', 'zurueckgezogen'],
-    ['laut', 'gesellig', 'party', 'viele freunde'],
-    ['brauche meine ruhe', 'mag es ruhig', 'bin eher ruhig', 'lebe gerne ruhig', 'ruhige atmosphaere', 'brauche stille', 'wenig kontakt']
+    ['ruhig', 'leise', 'introvertiert', 'zurueckgezogen', 'ruhe'],
+    ['laut', 'party', 'viele freunde', 'gesellig'],
+    ['brauche meine ruhe', 'bin eher ruhig', 'ruhige atmosphaere', 'wenig kontakt', 'brauche stille']
   );
 
   const social = checkTrait('social',
     ['gesellig', 'kommunikativ', 'extrovertiert', 'offen', 'kontaktfreudig'],
     ['introvertiert', 'ruhig', 'alleine'],
-    ['liebe es zusammen', 'freunde einladen', 'gemeinsam kochen', 'wir kochen', 'zusammen essen', 'offene wg', 'aktives wg leben', 'gerne zusammen', 'viele freunde']
+    ['liebe es zusammen', 'freunde einladen', 'gemeinsam kochen', 'offene wg', 'gerne zusammen']
   );
 
   const clean = checkTrait('clean',
-    ['sauber', 'ordentlich', 'ordnung', 'aufgeraeumt', 'hygienisch', 'reinlich'],
-    ['unordentlich', 'chaotisch', 'chaos'],
-    ['halte ordnung', 'bin sehr ordentlich', 'putze regelmaessig', 'sauberkeit ist wichtig', 'ordnung halten']
-  );
-
-  const pets = checkTrait('pets',
-    ['hund', 'katze', 'tier', 'haustier', 'welpe', 'kitten', 'hamster', 'kaninchen', 'vogel'],
-    ['keine tiere', 'kein tier', 'tierallergie', 'ohne tiere'],
-    ['habe einen hund', 'habe eine katze', 'mit meiner katze', 'mit meinem hund', 'mein haustier', 'meine katze', 'mein hund']
-  );
-
-  const smoking = checkTrait('smoking',
-    ['rauche', 'raucher', 'raucherin', 'zigarette', 'kippe', 'tabak'],
-    ['nichtraucher', 'nicht rauche', 'rauche nicht', 'aufgehoert', 'ex-raucher'],
-    ['bin raucher', 'rauche gelegentlich', 'rauche draussen', 'rauche wenig']
+    ['sauber', 'ordentlich', 'ordnung', 'aufgeraeumt', 'hygienisch'],
+    ['unordentlich', 'chaotisch'],
+    ['halte ordnung', 'bin sehr ordentlich', 'sauberkeit ist wichtig', 'putze regelmaessig']
   );
 
   const furnished = checkTrait('furnished',
     ['moebliert', 'eingerichtet', 'moebel vorhanden'],
     ['unmoebliert', 'eigene moebel', 'bringe moebel mit'],
-    ['moebliertes zimmer', 'bereits eingerichtet', 'mit moebeln', 'moebel inklusive']
+    ['moebliertes zimmer', 'bereits eingerichtet', 'moebel inklusive']
   );
 
-  // ── LEBENSSTIL ──────────────────────────────────────────────
   const is_student = checkTrait('student',
-    ['student', 'studentin', 'studiere', 'uni', 'hochschule', 'bachelor', 'master', 'semester', 'bht', 'vorlesung', 'klausur'],
+    ['student', 'studentin', 'studiere', 'uni', 'hochschule', 'bachelor', 'master', 'semester', 'bht'],
     [],
-    ['studiere an der', 'bin student', 'bin studentin', 'im ersten semester', 'schreibe meine']
+    ['studiere an der', 'bin student', 'bin studentin', 'im ersten semester']
   );
 
   const is_working = checkTrait('working',
-    ['arbeit', 'beruf', 'job', 'buero', 'vollzeit', 'teilzeit', 'freelance', 'freiberuf', 'angestellt', 'kollegen'],
+    ['arbeit', 'beruf', 'job', 'buero', 'vollzeit', 'teilzeit', 'freelance', 'angestellt'],
     [],
-    ['arbeite als', 'bin berufstaetig', 'arbeite von', 'gehe zur arbeit', 'bin angestellt']
+    ['arbeite als', 'bin berufstaetig', 'gehe zur arbeit']
   );
 
   const homeoffice = checkTrait('homeoffice',
-    ['homeoffice', 'home office', 'remote', 'von zuhause'],
+    ['homeoffice', 'home office', 'remote'],
     [],
-    ['arbeite von zuhause', 'bin oft zuhause', 'home office tage', 'tage im homeoffice', 'remote work']
+    ['arbeite von zuhause', 'bin oft zuhause', 'home office tage', 'remote work']
   );
 
   const sport = checkTrait('sport',
-    ['sport', 'fitness', 'gym', 'jogge', 'laufe', 'fahrrad', 'schwimme', 'yoga', 'pilates', 'training', 'fussball'],
+    ['sport', 'fitness', 'gym', 'jogge', 'laufe', 'fahrrad', 'yoga', 'training'],
     [],
-    ['treibe sport', 'gehe ins gym', 'mache sport', 'bin sportlich', 'jogge regelmaessig']
+    ['treibe sport', 'gehe ins gym', 'bin sportlich', 'jogge regelmaessig']
   );
 
   const night_owl = checkTrait('night_owl',
-    ['nacht', 'nachtmensch', 'spaet auf', 'spaet schlafen', 'ausgehen'],
-    ['fruehaufsteher', 'frueh auf', 'morgenmensch'],
+    ['nacht', 'nachtmensch', 'spaet auf', 'ausgehen'],
+    ['fruehaufsteher', 'frueh auf'],
     ['bin ein nachtmensch', 'schlafe spaet', 'komme spaet nach hause']
   );
 
   const early_bird = checkTrait('early_bird',
-    ['fruehaufsteher', 'frueh auf', 'morgenmensch', 'frueh wach'],
+    ['fruehaufsteher', 'frueh auf', 'morgenmensch'],
     ['nachtmensch', 'spaet aufstehen'],
-    ['stehe frueh auf', 'bin ein fruehaufsteher', 'morgens aktiv']
+    ['stehe frueh auf', 'bin ein fruehaufsteher']
   );
 
   const vegan = checkTrait('vegan',
-    ['vegan', 'vegetarisch', 'vegetarier', 'pflanzenbasiert'],
+    ['vegan', 'vegetarisch', 'vegetarier'],
     [],
-    ['lebe vegan', 'esse vegan', 'bin veganer', 'bin vegetarierin']
+    ['lebe vegan', 'bin veganer', 'bin vegetarierin']
   );
 
   const musician = checkTrait('musician',
-    ['musik', 'instrument', 'gitarre', 'klavier', 'drums', 'singe', 'band', 'proben'],
+    ['musik', 'gitarre', 'klavier', 'drums', 'singe', 'band'],
     [],
-    ['spiele gitarre', 'spiele klavier', 'mache musik', 'bin musiker']
+    ['spiele gitarre', 'mache musik', 'bin musiker']
   );
 
   const international = checkTrait('international',
-    ['erasmus', 'austausch', 'international', 'ausland', 'auslaender', 'komme aus'],
+    ['erasmus', 'austausch', 'international', 'ausland', 'komme aus'],
     [],
-    ['bin aus', 'komme aus', 'bin erasmus', 'bin international', 'lebe seit']
+    ['bin aus', 'komme aus', 'bin erasmus']
   );
 
   const cook = checkTrait('cook',
     ['kochen', 'koche', 'rezepte', 'backen'],
     [],
-    ['koche gerne', 'liebe kochen', 'bin leidenschaftlicher', 'koche oft']
-  );
-
-  const homebody = checkTrait('homebody',
-    ['zuhause', 'lieber zuhause', 'abends zuhause'],
-    ['ausgehen', 'party', 'unterwegs'],
-    ['bin oft zuhause', 'bleibe lieber zuhause', 'gemuetliche abende zuhause']
+    ['koche gerne', 'liebe kochen', 'koche oft']
   );
 
   const active = checkTrait('active',
     ['aktiv', 'unterwegs', 'ausgehen', 'erkunden', 'reisen'],
     ['zuhause', 'ruhig'],
-    ['bin viel unterwegs', 'gehe gerne aus', 'erkunde berlin', 'bin sehr aktiv']
+    ['bin viel unterwegs', 'gehe gerne aus', 'bin sehr aktiv']
   );
 
-  // ── PRIORITÄTEN ERMITTELN ───────────────────────────────────
-  // Was ist der Person am wichtigsten?
-  // Die Prioritäten werden aus dem Text extrahiert, indem nach bestimmten Schlüsselwörtern gesucht wird,
-  //  die auf die Wichtigkeit bestimmter Aspekte hinweisen.
+  const homebody = checkTrait('homebody',
+    ['zuhause', 'lieber zuhause', 'abends zuhause'],
+    ['ausgehen', 'party'],
+    ['bin oft zuhause', 'bleibe lieber zuhause', 'gemuetliche abende']
+  );
+
+  // Prioritäten
   const priorities = [];
-
-  // Analyse von Emphase-Wörtern
-  const emphasisPatterns = [
-    { kw: ['sehr wichtig', 'absolut wichtig', 'unbedingt', 'muss', 'am wichtigsten'], boost: 3 },
-    { kw: ['wichtig', 'wuensche mir', 'wuenscht', 'bevorzuge', 'mag'], boost: 2 },
-    { kw: ['gerne', 'moechte', 'suche'], boost: 1 },
-  ];
-
-  // Bezirk-Priorität
   if (t.includes('unbedingt') && extractDistricts(text).length > 0) priorities.push('district_critical');
-  // Budget-Priorität
-  if (t.includes('guenstig') || t.includes('preiswert') || t.includes('erschwinglich')) priorities.push('budget_critical');
-  // Ruhe-Priorität
-  if (t.includes('sehr ruhig') || t.includes('absolute ruhe') || t.includes('ruhe ist mir wichtig')) priorities.push('quiet_critical');
-  // Haustier-Priorität
-  if (t.includes('haustier erlaubt') || t.includes('katze muss') || t.includes('hund muss')) priorities.push('pets_critical');
+  if (t.match(/guenstig|preiswert|erschwinglich|nicht mehr als|maximal/)) priorities.push('budget_critical');
+  if (t.match(/sehr ruhig|absolute ruhe|ruhe ist mir wichtig/)) priorities.push('quiet_critical');
+  if (t.match(/haustier (?:muss|unbedingt)|katze muss|hund muss/)) priorities.push('pets_critical');
 
   return {
-    quiet, social, clean, pets, smoking, furnished,
+    quiet, social, clean,
+    pets: finalPets,
+    smoking: finalSmoking,
+    furnished,
     is_student, is_working, homeoffice, sport,
     night_owl, early_bird, vegan, musician, international,
     cook, homebody, active,
@@ -323,78 +319,37 @@ function analyzePersonality(text) {
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  LEVEL 3 — ZIMMER PRÄFERENZEN
-// Diese Funktion extrahiert aus dem Text die Präferenzen des Nutzers bezüglich Zimmergröße, Stockwerk,
-//  Balkon, Garten, Einzel- oder Doppelzimmer, Badezimmer, Internet/WLAN und Keller/Fahrradkeller.
+//  LEVEL 6 — ZIMMER PRÄFERENZEN
 // ═══════════════════════════════════════════════════════════════
 function extractRoomPreferences(text) {
   const t = normalize(text);
   const prefs = {};
 
-  // Zimmergröße
   const sizeMatch = t.match(/(\d{2,3})\s*(?:m2|qm|quadrat)/);
   if (sizeMatch) prefs.preferred_size = parseInt(sizeMatch[1]);
 
-  // Erdgeschoss / Obergeschoss
-  if (t.includes('erdgeschoss') || t.includes('eg ')) prefs.floor_preference = 'ground';
-  if (t.includes('obergeschoss') || t.includes('hoch oben')) prefs.floor_preference = 'high';
-
-  // Balkon
   if (t.includes('balkon') || t.includes('terrasse')) prefs.wants_balcony = true;
-
-  // Garten
   if (t.includes('garten') || t.includes('innenhof')) prefs.wants_garden = true;
-
-  // Einzel vs. Doppelzimmer
-  if (t.includes('einzelzimmer') || t.includes('eigenes zimmer')) prefs.room_type = 'single';
-  if (t.includes('doppelzimmer') || t.includes('wg zimmer')) prefs.room_type = 'wg';
-
-  // Badezimmer
   if (t.includes('eigenes bad') || t.includes('eigenes badezimmer')) prefs.private_bathroom = true;
-
-  // Internet / WLAN
   if (t.includes('wlan') || t.includes('internet') || t.includes('wifi')) prefs.needs_wifi = true;
-
-  // Keller / Fahrradkeller
   if (t.includes('keller') || t.includes('fahrradkeller')) prefs.needs_storage = true;
 
   return prefs;
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  MAIN ANALYZER — kombiniert alle Level
-//  Diese Funktion analysiert den Text des Nutzers und extrahiert alle relevanten Informationen: Budget, Bezirke,
+//  MAIN ANALYZER
 // ═══════════════════════════════════════════════════════════════
 function analyzeLifestyle(text) {
   const budget_max = extractBudget(text);
   const districts = extractDistricts(text);
   const personality = analyzePersonality(text);
   const roomPrefs = extractRoomPreferences(text);
-  const t = normalize(text);
 
-  // Keywords für späteres Matching
-  const keywords = [];
-  if (personality.is_student) keywords.push('student');
-  if (personality.is_working) keywords.push('working');
-  if (personality.homeoffice) keywords.push('homeoffice');
-  if (personality.quiet) keywords.push('quiet');
-  if (personality.social) keywords.push('social');
-  if (personality.clean) keywords.push('clean');
-  if (personality.pets) keywords.push('pets');
-  if (personality.smoking) keywords.push('smoking');
-  if (personality.furnished) keywords.push('furnished');
-  if (personality.sport) keywords.push('sport');
-  if (personality.vegan) keywords.push('vegan');
-  if (personality.night_owl) keywords.push('night_owl');
-  if (personality.early_bird) keywords.push('early_bird');
-  if (personality.homeoffice) keywords.push('homeoffice');
-  if (personality.musician) keywords.push('musician');
-  if (personality.international) keywords.push('international');
-  if (personality.cook) keywords.push('cook');
-  if (personality.homebody) keywords.push('homebody');
-  if (personality.active) keywords.push('active');
+  const keywords = Object.entries(personality)
+    .filter(([key, val]) => val === true && key !== 'priorities')
+    .map(([key]) => key);
 
-  // Zusammenfassung
   const traits = [];
   if (personality.is_student) traits.push('Student/in');
   if (personality.is_working) traits.push('Berufstätig');
@@ -404,6 +359,7 @@ function analyzeLifestyle(text) {
   if (personality.clean) traits.push('Ordentlich');
   if (personality.pets) traits.push('Hat Haustier');
   if (personality.smoking) traits.push('Raucher/in');
+  else traits.push('Nichtraucher/in');
   if (personality.furnished) traits.push('Möbliert bevorzugt');
   if (personality.sport) traits.push('Sportlich');
   if (personality.vegan) traits.push('Vegan/Veg.');
@@ -412,7 +368,6 @@ function analyzeLifestyle(text) {
   if (personality.musician) traits.push('Musiker/in');
   if (personality.international) traits.push('International');
   if (personality.cook) traits.push('Kochbegeistert');
-  if (personality.homebody) traits.push('Homeboddy');
   if (personality.active) traits.push('Aktiv/Unterwegs');
 
   const summary = [
@@ -420,39 +375,46 @@ function analyzeLifestyle(text) {
     districts.length > 0 ? `Bezirke: ${districts.map(d => d.name).join(', ')}.` : '',
     `Budget: bis ${budget_max}€/Monat.`,
     roomPrefs.preferred_size ? `Zimmergröße: ~${roomPrefs.preferred_size}m².` : '',
-    personality.priorities.length > 0 ? `Prioritäten: ${personality.priorities.join(', ')}.` : '',
   ].filter(Boolean).join(' ');
+
+  const confidence = Math.min(100, Math.round(
+    (keywords.length * 5) +
+    (districts.length * 10) +
+    (budget_max !== 800 ? 15 : 0) +
+    (text.length > 100 ? 10 : 0) +
+    (text.length > 200 ? 5 : 0)
+  ));
+
+  // smoking_mentioned: war Rauchen explizit im Text?
+  const t_check = normalize(text);
+  const smokingMentioned =
+    t_check.includes('rauche') || t_check.includes('raucher') ||
+    t_check.includes('zigarette') || t_check.includes('nichtraucher') ||
+    t_check.includes('nicht rauche') || t_check.includes('rauchfrei') ||
+    t_check.includes('keine raucher') || t_check.includes('kein raucher');
 
   return {
     budget_max,
     preferred_districts: districts.map(d => d.name),
     districts_with_coords: districts,
     ...personality,
+    smoking_mentioned: smokingMentioned,
     room_preferences: roomPrefs,
     keywords,
     summary,
     text_length: text.length,
-    confidence: Math.min(100, Math.round(
-      (keywords.length * 5) +
-      (districts.length * 10) +
-      (budget_max !== 800 ? 15 : 0) +
-      (text.length > 100 ? 10 : 0)
-    )),
+    confidence,
   };
 }
 
 // ═══════════════════════════════════════════════════════════════
-//  SMART MATCHING SCORE (multi-dimensional)
-// Diese Funktion bewertet, wie gut ein Listing zu den Präferenzen des Nutzers passt.
-// Sie berücksichtigt Budget, Bezirk, Haustiere, Rauchen, Möblierung, Zimmergröße und Homeoffice-Bonus.
-// Die maximale Punktzahl beträgt 100. Ein Score unter 50 gilt als schlecht, 50-70 als mittelmäßig,
-//  70-90 als gut und über 90 als sehr gut.
+//  SMART MATCHING SCORE
 // ═══════════════════════════════════════════════════════════════
 function scoreMatch(analysis, listing) {
   let score = 30;
   const positives = [];
   const negatives = [];
-  const blockers = []; // dealbreaker
+  const blockers = [];
 
   // ── BUDGET (35 Punkte max) ───────────────────────────────
   if (analysis.budget_max && listing.price) {
@@ -494,8 +456,32 @@ function scoreMatch(analysis, listing) {
     }
   }
 
-  // ── HAUSTIERE (Dealbreaker wenn kritisch) ────────────────
-  if (analysis.pets) {
+  // ── RAUCHEN (verbessert — klare Logik) ───────────────────
+  // analysis.smoking = true  → Nutzer raucht
+  // analysis.smoking = false → Nutzer raucht NICHT (Nichtraucher)
+  if (analysis.smoking === true) {
+    // Nutzer ist Raucher
+    if (listing.smoking_allowed) {
+      score += 12;
+      positives.push('✓ Rauchen erlaubt');
+    } else {
+      score -= 20;
+      negatives.push('✗ Kein Rauchen erlaubt — Raucher-WG nicht passend');
+    }
+  } else if (analysis.smoking === false) {
+    // Nutzer ist Nichtraucher
+    if (!listing.smoking_allowed) {
+      score += 10;
+      positives.push('✓ Nichtraucher-WG — perfekt');
+    } else {
+      // Raucher-WG für Nichtraucher = Dealbreaker!
+      score -= 25;
+      blockers.push('🚫 Raucher-WG — du bist Nichtraucher!');
+    }
+  }
+
+  // ── HAUSTIERE ────────────────────────────────────────────
+  if (analysis.pets === true) {
     if (listing.pets_allowed) {
       score += analysis.priorities?.includes('pets_critical') ? 20 : 15;
       positives.push('✓ Haustiere erlaubt');
@@ -508,18 +494,11 @@ function scoreMatch(analysis, listing) {
         negatives.push('✗ Keine Haustiere erlaubt');
       }
     }
-  } else if (!analysis.pets && !listing.pets_allowed) {
-    score += 5;
-    positives.push('✓ Tierfreie WG (passt)');
-  }
-
-  // ── RAUCHEN ──────────────────────────────────────────────
-  if (analysis.smoking) {
-    if (listing.smoking_allowed) { score += 12; positives.push('✓ Rauchen erlaubt'); }
-    else { score -= 15; negatives.push('✗ Kein Rauchen'); }
-  } else {
-    if (!listing.smoking_allowed) { score += 8; positives.push('✓ Nichtraucher-WG'); }
-    else { score -= 3; }
+  } else if (analysis.pets === false) {
+    if (!listing.pets_allowed) {
+      score += 5;
+      positives.push('✓ Tierfreie WG (passt)');
+    }
   }
 
   // ── MÖBLIERT ─────────────────────────────────────────────
@@ -527,7 +506,7 @@ function scoreMatch(analysis, listing) {
     if (listing.furnished) { score += 10; positives.push('✓ Möbliert'); }
     else { score -= 7; negatives.push('✗ Nicht möbliert'); }
   } else {
-    if (!listing.furnished) { score += 3; }
+    if (!listing.furnished) score += 3;
   }
 
   // ── ZIMMERGRÖSSE ─────────────────────────────────────────
@@ -535,7 +514,7 @@ function scoreMatch(analysis, listing) {
     const diff = Math.abs(listing.size_m2 - analysis.room_preferences.preferred_size);
     if (diff <= 3) { score += 8; positives.push(`✓ Perfekte Größe (${listing.size_m2}m²)`); }
     else if (diff <= 8) { score += 4; positives.push(`~ Ähnliche Größe (${listing.size_m2}m²)`); }
-    else if (diff > 15) { score -= 3; }
+    else if (diff > 15) score -= 3;
   }
 
   // ── HOMEOFFICE BONUS ─────────────────────────────────────
@@ -544,11 +523,9 @@ function scoreMatch(analysis, listing) {
     positives.push('✓ Ausreichend Platz fürs Homeoffice');
   }
 
-  const finalScore = Math.max(5, Math.min(100, Math.round(score)));
-
-  // Wenn Dealbreaker vorhanden — Score stark reduzieren
   const hasBlocker = blockers.length > 0;
-  const adjustedScore = hasBlocker ? Math.min(finalScore, 25) : finalScore;
+  const rawScore = Math.max(5, Math.min(100, Math.round(score)));
+  const adjustedScore = hasBlocker ? Math.min(rawScore, 25) : rawScore;
 
   const label =
     adjustedScore >= 90 ? '🔥 Perfekter Match!' :
@@ -568,7 +545,6 @@ function scoreMatch(analysis, listing) {
 
 // ═══════════════════════════════════════════════════════════════
 //  ROUTES
-// Diese Routen werden von der Frontend-App aufgerufen, um die KI-Funktionen zu nutzen.
 // ═══════════════════════════════════════════════════════════════
 
 // POST /api/ai/analyze
@@ -608,7 +584,6 @@ router.get('/recommendations', auth, async (req, res) => {
       return { ...listing, ai_score: score, ai_label: label, ai_details: details, has_blockers };
     });
 
-    // Sortierung: Zuerst nach Blockers, dann nach Score
     scored.sort((a, b) => {
       if (a.has_blockers && !b.has_blockers) return 1;
       if (!a.has_blockers && b.has_blockers) return -1;
